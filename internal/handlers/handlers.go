@@ -288,6 +288,10 @@ func GetTelegramFileURL(fileID string) (string, error) {
 	return global.Bot.GetFileDirectURL(fileID)
 }
 
+func shouldRefreshTelegramURL(statusCode int) bool {
+	return statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden || statusCode == http.StatusNotFound
+}
+
 func HandleImage(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	uuid := vars["uuid"]
@@ -427,22 +431,73 @@ func HandleImage(w http.ResponseWriter, r *http.Request) {
 		Timeout: 30 * time.Second,
 	}
 
-	req, err := http.NewRequestWithContext(r.Context(), "GET", currentURL, nil)
+	doRequest := func(url string) (*http.Response, error) {
+		req, reqErr := http.NewRequestWithContext(r.Context(), "GET", url, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+
+		// 转发 Range 请求头（支持视频流播放）
+		if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {
+			req.Header.Set("Range", rangeHeader)
+		}
+
+		return client.Do(req)
+	}
+
+	resp, err := doRequest(currentURL)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	// 转发 Range 请求头（支持视频流播放）
-	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {
-		req.Header.Set("Range", rangeHeader)
+	if shouldRefreshTelegramURL(resp.StatusCode) {
+		if cerr := resp.Body.Close(); cerr != nil {
+			log.Printf("failed to close stale response body: %v", cerr)
+		}
+
+		refreshedURL, refreshErr := GetTelegramFileURL(fileID)
+		if refreshErr != nil {
+			http.Error(w, "Failed to refresh file URL", http.StatusBadGateway)
+			return
+		}
+
+		currentURL = refreshedURL
+
+		// 更新缓存
+		global.URLCacheMux.Lock()
+		global.URLCache[telegramURL] = &global.FileURLCache{
+			URL:       refreshedURL,
+			ExpiresAt: time.Now().Add(global.URLCacheTime),
+		}
+		global.URLCacheMux.Unlock()
+
+		// 最佳努力回写数据库中的直链
+		err = db.WithDBTimeout(func(ctx context.Context) error {
+			_, execErr := global.DB.ExecContext(ctx,
+				"UPDATE images SET telegram_url = ? WHERE proxy_url LIKE ?",
+				refreshedURL, fmt.Sprintf("/file/%s%%", uuid))
+			return execErr
+		})
+		if err != nil {
+			log.Printf("Failed to persist refreshed telegram_url: %v", err)
+		}
+
+		resp, err = doRequest(currentURL)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		if shouldRefreshTelegramURL(resp.StatusCode) {
+			if cerr := resp.Body.Close(); cerr != nil {
+				log.Printf("failed to close retry response body: %v", cerr)
+			}
+			http.Error(w, "Failed to fetch file from Telegram", http.StatusBadGateway)
+			return
+		}
 	}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
 	defer func() {
 		if cerr := resp.Body.Close(); cerr != nil {
 			log.Printf("failed to close response body: %v", cerr)

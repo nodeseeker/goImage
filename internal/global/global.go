@@ -40,7 +40,7 @@ var (
 	// URLCache 用于存储文件URL的缓存
 	URLCache     = make(map[string]*FileURLCache)
 	URLCacheMux  sync.RWMutex
-	URLCacheTime = 23 * time.Hour // Telegram URL 通常 24 小时过期
+	URLCacheTime = 55 * time.Minute // Telegram 仅保证下载链接至少1小时有效
 )
 
 // Config 应用配置结构
